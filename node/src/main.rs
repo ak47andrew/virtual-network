@@ -7,7 +7,7 @@ use std::{
 
 use crate::PeerConnection::{Connected, Disconnected, NotConnected, Waiting};
 
-// State during the program: NotConnected -> Waiting (Optional) -> Connected -> Disconnected -> Waiting/Connected -> ...
+// State during the program: NotConnected -(connect)> Waiting/Connected -> Disconnected -(connect)> Waiting/Connected -> ...
 pub enum PeerConnection {
     NotConnected,          // Was never connected
     Disconnected,          // Was connected but peer disconnected
@@ -15,10 +15,85 @@ pub enum PeerConnection {
     Waiting(UnixListener), // Waiting for peer to connect
 }
 
+#[derive(Debug)]
+struct Frame {
+    payload_size: u16,
+    frame_number: u8,
+    payload: Vec<u8>,
+}
+
+// TODO: move to blocking
+
+impl Frame {
+    pub fn create_empty(payload_size: u16, frame_number: u8) -> Self {
+        Self {
+            payload_size,
+            frame_number,
+            payload: vec![0u8; payload_size as usize],
+        }
+    }
+
+    pub fn from_payload(frame_number: u8, payload: &[u8]) -> Self {
+        assert!(payload.len() < u16::MAX as usize);
+        Self {
+            payload_size: payload.len() as u16,
+            frame_number,
+            payload: payload.to_vec(),
+        }
+    }
+
+    pub fn recv(stream: &mut impl io::Read) -> Result<Self, String> {
+        let payload_size = u16::from_be_bytes(Frame::_recv::<2>(stream)?);
+        let frame_number = Frame::_recv::<1>(stream)?[0];
+        let payload = Frame::_recv_vec(stream, payload_size as usize)?;
+
+        Ok(Self {
+            payload_size,
+            frame_number,
+            payload,
+        })
+    }
+
+    fn _recv_into(stream: &mut impl io::Read, buff: &mut [u8]) -> Result<(), String> {
+        match stream.read(buff) {
+            Ok(0) => Err(String::from("Peer closed the connection")),
+            Ok(n) => {
+                if n != buff.len() {
+                    Err(String::from("partial read"))
+                } else {
+                    Ok(())
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock => Err(String::from("No data")),
+            Err(e) => Err(format!("Unknown error: {}", e)),
+        }
+    }
+
+    fn _recv<const N: usize>(stream: &mut impl io::Read) -> Result<[u8; N], String> {
+        let mut buff = [0u8; N];
+        Self::_recv_into(stream, &mut buff)?;
+        Ok(buff)
+    }
+
+    fn _recv_vec(stream: &mut impl io::Read, len: usize) -> Result<Vec<u8>, String> {
+        let mut buff = vec![0u8; len];
+        Self::_recv_into(stream, &mut buff)?;
+        Ok(buff)
+    }
+
+    pub fn send(&self, stream: &mut impl io::Write) {
+        let mut out = vec![];
+
+        out.extend(self.payload_size.to_be_bytes());
+        out.push(self.frame_number);
+        out.extend(&self.payload);
+
+        stream.write_all(&out).unwrap();
+    }
+}
+
 fn main() {
     let mut peer_conn = PeerConnection::NotConnected;
-    // TODO: send/recv not sending packets through socket
-
     // Terminal
     loop {
         let (cmd, args) = parse_command(read_line(">>>"));
@@ -75,8 +150,10 @@ fn main() {
                     Connected(stream) => stream,
                 };
 
+                let frame = Frame::from_payload(0, &msg.into_bytes());
+
                 stream.set_nonblocking(false).unwrap();
-                stream.write_all(msg.as_bytes()).unwrap();
+                frame.send(stream);
                 stream.flush().unwrap();
                 stream.set_nonblocking(true).unwrap();
             }
@@ -97,16 +174,9 @@ fn main() {
                     Connected(stream) => stream,
                 };
 
-                let mut buff = [0u8; 4096]; // TODO: add proper "Read till the end" loop
-                match stream.read(&mut buff) {
-                    Ok(0) => {
-                        println!("Peer closed the connection");
-                    }
-                    Ok(n) => println!("{}", str::from_utf8(&buff[..n]).unwrap()),
-                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                        println!("No data available yet");
-                    }
-                    Err(e) => panic!("Unknown error: {}", e),
+                match Frame::recv(stream) {
+                    Ok(f) => println!("Frame: {:?}", f),
+                    Err(e) => println!("Error: {}", e),
                 }
             }
             line => {
